@@ -147,6 +147,38 @@ jobs:
           path: uefi-sheng
           submodules: false
 
+      - name: fix NativeMetal iOS 27 SDK availability
+        if: inputs.os == '27'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('NativeMetal/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
+          s = p.read_text(encoding='utf-8')
+          repls = [
+              (
+                  '[self memoryBarrierWithScope:(allColorAttachments ? MTLBarrierScopeRenderTargets : MTLBarrierScopeBuffers)',
+                  '[self memoryBarrierWithScope:(allColorAttachments ? (MTLBarrierScope)4 : MTLBarrierScopeBuffers)',
+              ),
+              (
+                  '[self memoryBarrierWithScope:MTLBarrierScopeRenderTargets',
+                  '[self memoryBarrierWithScope:(MTLBarrierScope)4',
+              ),
+              (
+                  '[self _push:^(NMV2RenderCommandEncoder *e) { [e textureBarrier]; }];',
+                  '[self _push:^(NMV2RenderCommandEncoder *e) { [e memoryBarrierWithScope:(MTLBarrierScope)4 afterStages:MTLRenderStageFragment beforeStages:MTLRenderStageFragment]; }];',
+              ),
+              (
+                  '((options & MTLResourceStorageModeMask) == MTLResourceStorageModeManaged)',
+                  '((options & MTLResourceStorageModeMask) == (MTLResourceOptions)(1UL << 4))',
+              ),
+          ]
+          for old, new in repls:
+              assert old in s, f'missing expected pattern: {old}'
+              s = s.replace(old, new, 1)
+          p.write_text(s, encoding='utf-8')
+          print('Patched NativeAdrenoMetalV2.mm for iOS 27 SDK cleanly.')
+          PY
+
       - name: select Xcode
         run: |
           XCODE_DEV=""
