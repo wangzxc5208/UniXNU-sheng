@@ -47,6 +47,10 @@ on:
         description: "Required SHA-256 when data_seed_url is supplied"
         type: string
         default: ""
+      root_storage:
+        description: "Also build matching verified userdata-root.img.zst"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -61,6 +65,7 @@ jobs:
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
+      UNIXNU_IPSW_JOBS: 16
     steps:
       - name: resolve refs and build paths
         id: refs
@@ -276,6 +281,51 @@ jobs:
               raise SystemExit('No saved seed. Supply the ORIGINAL seed for an existing installation, or select init_data for a FIRST installation')
           PY
 
+      - name: prepare root policies
+        if: inputs.root_storage
+        working-directory: UniXNU
+        env:
+          OS_PROFILE: ${{ inputs.os }}
+          CFG_DIR: ${{ steps.refs.outputs.cfg_dir }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          OS_ARG=$([ "$OS_PROFILE" = "macos" ] && echo "macos-27" || echo "$OS_PROFILE")
+          ./unixnu defconfig "${CFG_DIR}_defconfig" -D ../device --os "$OS_ARG"
+          ./unixnu fetch --os "$OS_ARG"
+          python3 - "$OS_ARG" <<'PY'
+          import subprocess, sys
+          from pathlib import Path
+          os_arg = sys.argv[1]
+          root = Path.cwd()
+          sys.path.insert(0, str(root / 'scripts'))
+          from unixnu.cli import parser as cli_parser, prepare
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          from unixnu.userdata import disk_blocks, image_size
+          ctx = Context(cli_parser().parse_args(['build', 'kernel', '-D', str((root / '../device').resolve()), '--os', os_arg]))
+          prepare(ctx, ['kernel'])
+          source = Ipsw(ctx)
+          runtime = ctx.work / 'runtime'
+          runtime.mkdir(parents=True, exist_ok=True)
+          policies = ctx.work / 'policies'
+          policies.mkdir(parents=True, exist_ok=True)
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              image = source.disk_image(window['component'])
+              raw = runtime / f'{name}.raw'
+              size = image_size(image)
+              try:
+                  with raw.open('wb') as output:
+                      for block in disk_blocks(image, size):
+                          output.write(block)
+                  volume = ctx.board['root'][name.lower() + '_volume_uuid']
+                  subprocess.run([sys.executable, str(root / 'scripts/make-root-policies.py'),
+                                  '--tree', str(ctx.tree), '--output', str(policies),
+                                  '--window', f'{name}={raw}:{volume}'], check=True)
+              finally:
+                  raw.unlink(missing_ok=True)
+          PY
+
       - name: package
         working-directory: device
         env:
@@ -335,3 +385,38 @@ jobs:
             ${{ steps.refs.outputs.work_dir }}/payload/payload.img
             ${{ steps.refs.outputs.work_dir }}/kernel/kernel.macho
             ${{ steps.refs.outputs.work_dir }}/package.manifest.json
+
+      - name: build root storage
+        if: inputs.root_storage
+        working-directory: UniXNU
+        env:
+          OS_PROFILE: ${{ inputs.os }}
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          OS_ARG=$([ "$OS_PROFILE" = "macos" ] && echo "macos-27" || echo "$OS_PROFILE")
+          python3 - "$OS_ARG" <<'PY'
+          import subprocess, sys
+          os_arg = sys.argv[1]
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', os_arg]))
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
+          subprocess.run(['./unixnu', 'build', 'userdata', '--os', os_arg, *objects], check=True)
+          PY
+          cd ..
+          mkdir -p userdata-artifacts
+          cp "$WORK_DIR/userdata/userdata-root.json" userdata-artifacts/
+          zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o userdata-artifacts/userdata-root.img.zst
+
+      - name: userdata-root
+        if: inputs.root_storage
+        uses: actions/upload-artifact@v4
+        with:
+          name: userdata-root-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
+          path: userdata-artifacts/
+          compression-level: 0
+          retention-days: 1
